@@ -1,0 +1,103 @@
+name: Build Android Wheel (On Demand)
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "PyPI package name (e.g. msgpack, ujson, regex)"
+        required: true
+        type: string
+      version:
+        description: "Optional exact version (leave empty for latest)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-wheel:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_API: "26"
+      PY_VER: "3.14.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android NDK r27c
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Fetch CPython 3.14t headers & cross-compile wheel
+        run: |
+          set -euo pipefail
+          PKG="${{ inputs.package }}"
+          VER="${{ inputs.version }}"
+          SPEC="$PKG"
+          if [ -n "$VER" ]; then SPEC="${PKG}==${VER}"; fi
+
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC="$BIN/aarch64-linux-android${ANDROID_API}-clang"
+          export CXX="$BIN/aarch64-linux-android${ANDROID_API}-clang++"
+          export AR="$BIN/llvm-ar"
+          export RANLIB="$BIN/llvm-ranlib"
+          export STRIP="$BIN/llvm-strip"
+          export LDSHARED="$CC -shared -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all -Wl,--allow-shlib-undefined"
+          export CFLAGS="-fPIC -O2 -DPy_GIL_DISABLED=1"
+          export CXXFLAGS="$CFLAGS"
+          export LDFLAGS="-Wl,-z,max-page-size=16384"
+
+          mkdir -p work dist
+          curl -sL "https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tar.xz" | tar -xJ -C work
+          PY_SRC="$PWD/work/Python-${PY_VER}"
+          (cd "$PY_SRC" && ./configure --disable-gil --disable-test-modules >/dev/null)
+          export CFLAGS="$CFLAGS -I$PY_SRC/Include -I$PY_SRC"
+          export CXXFLAGS="$CXXFLAGS -I$PY_SRC/Include -I$PY_SRC"
+
+          pip install --upgrade pip build wheel setuptools cython
+          pip download --no-binary=:all: --no-deps -d work/src "$SPEC"
+          SRC_FILE=$(ls work/src/* | head -n1)
+          mkdir -p work/pkg
+          case "$SRC_FILE" in
+            *.tar.gz|*.tgz) tar -xzf "$SRC_FILE" -C work/pkg --strip-components=1 ;;
+            *.zip) python3 -m zipfile -e "$SRC_FILE" work/pkg && mv work/pkg/*/* work/pkg/ 2>/dev/null || true ;;
+          esac
+
+          cd work/pkg
+          python3 -m build --wheel --no-isolation --outdir "$GITHUB_WORKSPACE/dist"
+          cd "$GITHUB_WORKSPACE"
+
+          # Normalize wheel tag for Android arm64-v8a
+          python3 - << 'PY'
+          from pathlib import Path
+          import re
+          for w in Path("dist").glob("*.whl"):
+              new_name = re.sub(r"cp3\d+-cp3\d+t?-[^.]+\.whl$", "py3-none-android_26_arm64_v8a.whl", w.name)
+              if new_name != w.name:
+                  w.rename(w.with_name(new_name))
+                  print("RENAMED:", w.name, "->", new_name)
+          PY
+          ls -lh dist/
+
+      - name: Publish Release & trigger index update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PKG=$(echo "${{ inputs.package }}" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
+          VER="${{ inputs.version }}"
+          TAG="${PKG}-${VER:-latest}"
+          gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
+          gh release create "$TAG" dist/*.whl \
+            --repo "${{ github.repository }}" \
+            --title "${{ inputs.package }} ${VER:-latest} (Android arm64-v8a 16KB)" \
+            --notes "Cross-compiled with NDK r27c, API 26+, 16KB page-aligned for PyStudio"
+          gh workflow run publish_index.yml --repo "${{ github.repository }}" --ref main
