@@ -5,7 +5,7 @@ PEP 503 Simple Repository index hosting prebuilt Android (`arm64-v8a`, 16KB page
 ## Usage
 
 ```bash
-pip install --extra-index-url https://mahmoud-ahmid.github.io/pystudio-wheels/simple/ <package>
+pip install --extra-index-url https://mahmoud-ahmid.github.io/pystudio-wheels/ <package>
 ```
 
 ## Adding a Wheel

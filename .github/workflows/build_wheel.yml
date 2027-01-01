@@ -232,3 +232,4 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "${{ inputs.package }} ${VER:-latest} (Android arm64-v8a 16KB)" \
             --notes "Cross-compiled with NDK r27c, CPython 3.14t, API 26+, verified AArch64 16KB page-aligned for PyStudio."
+          gh workflow run publish_index.yml --repo "${{ github.repository }}" --ref main
