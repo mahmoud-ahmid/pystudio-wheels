@@ -22,6 +22,9 @@ jobs:
     env:
       ANDROID_API: "26"
       PY_VER: "3.14.0"
+      PY_TAG: "cp314"
+      PY_ABI: "cp314t"
+      ANDROID_PLAT: "android_26_arm64_v8a"
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +38,23 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Fetch CPython 3.14t headers & cross-compile wheel
+      - name: Cache CPython 3.14t headers
+        id: py-cache
+        uses: actions/cache@v4
+        with:
+          path: work/Python-${{ env.PY_VER }}
+          key: cpython-${{ env.PY_VER }}-nogil-headers-v1
+
+      - name: Fetch CPython 3.14t headers
+        if: steps.py-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          curl -sL "https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tar.xz" | tar -xJ -C work
+          cd "work/Python-${PY_VER}"
+          ./configure --disable-gil --disable-test-modules >/dev/null
+
+      - name: Cross-compile wheel
         run: |
           set -euo pipefail
           PKG="${{ inputs.package }}"
@@ -45,49 +64,162 @@ jobs:
 
           NDK="${{ steps.ndk.outputs.ndk-path }}"
           BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PY_SRC="$PWD/work/Python-${PY_VER}"
+
           export CC="$BIN/aarch64-linux-android${ANDROID_API}-clang"
           export CXX="$BIN/aarch64-linux-android${ANDROID_API}-clang++"
           export AR="$BIN/llvm-ar"
           export RANLIB="$BIN/llvm-ranlib"
           export STRIP="$BIN/llvm-strip"
           export LDSHARED="$CC -shared -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all -Wl,--allow-shlib-undefined"
-          export CFLAGS="-fPIC -O2 -DPy_GIL_DISABLED=1"
+          export CFLAGS="-fPIC -O2 -DPy_GIL_DISABLED=1 -I$PY_SRC/Include -I$PY_SRC"
           export CXXFLAGS="$CFLAGS"
           export LDFLAGS="-Wl,-z,max-page-size=16384"
 
-          mkdir -p work dist
-          curl -sL "https://www.python.org/ftp/python/${PY_VER}/Python-${PY_VER}.tar.xz" | tar -xJ -C work
-          PY_SRC="$PWD/work/Python-${PY_VER}"
-          (cd "$PY_SRC" && ./configure --disable-gil --disable-test-modules >/dev/null)
-          export CFLAGS="$CFLAGS -I$PY_SRC/Include -I$PY_SRC"
-          export CXXFLAGS="$CXXFLAGS -I$PY_SRC/Include -I$PY_SRC"
-
+          mkdir -p work/src work/pkg dist
           pip install --upgrade pip build wheel setuptools cython
           pip download --no-binary=:all: --no-deps -d work/src "$SPEC"
+
           SRC_FILE=$(ls work/src/* | head -n1)
-          mkdir -p work/pkg
           case "$SRC_FILE" in
             *.tar.gz|*.tgz) tar -xzf "$SRC_FILE" -C work/pkg --strip-components=1 ;;
-            *.zip) python3 -m zipfile -e "$SRC_FILE" work/pkg && mv work/pkg/*/* work/pkg/ 2>/dev/null || true ;;
+            *.zip)
+              python3 -m zipfile -e "$SRC_FILE" work/pkg
+              TOP=$(find work/pkg -mindepth 1 -maxdepth 1 -type d | head -n1)
+              if [ -n "$TOP" ]; then mv "$TOP"/* work/pkg/ && rmdir "$TOP"; fi
+              ;;
+            *) echo "ERROR: unsupported sdist format: $SRC_FILE" >&2; exit 1 ;;
           esac
 
-          cd work/pkg
-          python3 -m build --wheel --no-isolation --outdir "$GITHUB_WORKSPACE/dist"
-          cd "$GITHUB_WORKSPACE"
+          (cd work/pkg && python3 -m build --wheel --no-isolation --outdir "$GITHUB_WORKSPACE/dist")
 
-          # Normalize wheel tag for Android arm64-v8a
-          python3 - << 'PY'
-          from pathlib import Path
+      - name: Retag wheel metadata & verify Android ELF (arm64-v8a, 16KB)
+        run: |
+          set -euo pipefail
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+
+          python3 - "$READELF" "$PY_TAG" "$PY_ABI" "$ANDROID_PLAT" << 'PY'
+          import base64
+          import hashlib
+          import os
           import re
-          for w in Path("dist").glob("*.whl"):
-              new_name = re.sub(r"cp3\d+-cp3\d+t?-[^.]+\.whl$", "py3-none-android_26_arm64_v8a.whl", w.name)
-              if new_name != w.name:
-                  w.rename(w.with_name(new_name))
-                  print("RENAMED:", w.name, "->", new_name)
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          readelf, py_tag, py_abi, plat = sys.argv[1:5]
+          forbidden_needed = {
+              "libc.so.6",
+              "libpthread.so.0",
+              "libm.so.6",
+              "ld-linux-x86-64.so.2",
+          }
+
+          def record_hash(data: bytes) -> str:
+              digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+              return f"sha256={digest}"
+
+          def verify_so(so_path: Path) -> None:
+              hdr = subprocess.check_output([readelf, "-h", str(so_path)], text=True)
+              if "AArch64" not in hdr:
+                  raise RuntimeError(f"{so_path.name}: not an AArch64 ELF")
+
+              ph = subprocess.check_output([readelf, "-lW", str(so_path)], text=True)
+              load_lines = [ln for ln in ph.splitlines() if ln.strip().startswith("LOAD")]
+              if not load_lines:
+                  raise RuntimeError(f"{so_path.name}: no LOAD segments found")
+              for ln in load_lines:
+                  align = int(ln.split()[-1], 16)
+                  if align < 0x4000:
+                      raise RuntimeError(f"{so_path.name}: LOAD alignment {hex(align)} < 0x4000 (16KB)")
+
+              dyn = subprocess.check_output([readelf, "-d", str(so_path)], text=True)
+              for lib in forbidden_needed:
+                  if f"[{lib}]" in dyn:
+                      raise RuntimeError(f"{so_path.name}: links host Linux library {lib}")
+
+              print(f"VERIFIED SO OK: {so_path.name} (AArch64, >=16KB align)")
+
+          dist = Path("dist")
+          wheels = list(dist.glob("*.whl"))
+          if not wheels:
+              raise RuntimeError("No wheel produced in dist/")
+
+          for whl in wheels:
+              has_so = False
+              with zipfile.ZipFile(whl, "r") as zin:
+                  names = zin.namelist()
+                  so_names = [n for n in names if n.endswith(".so")]
+                  has_so = bool(so_names)
+
+                  with tempfile.TemporaryDirectory() as td:
+                      td_path = Path(td)
+                      for s in so_names:
+                          zin.extract(s, td_path)
+                          verify_so(td_path / s)
+
+                  if not has_so:
+                      print(f"PURE PYTHON WHEEL OK: {whl.name}")
+                      continue
+
+                  target_tag = f"{py_tag}-{py_abi}-{plat}"
+                  new_name = re.sub(
+                      r"cp3\d+-cp3\d+t?-[^.]+\.whl$",
+                      f"{target_tag}.whl",
+                      whl.name,
+                  )
+                  new_whl = whl.with_name(new_name)
+                  tmp_whl = whl.with_suffix(".whl.tmp")
+
+                  wheel_meta_name = next((n for n in names if n.endswith(".dist-info/WHEEL")), None)
+                  record_name = next((n for n in names if n.endswith(".dist-info/RECORD")), None)
+
+                  updated_wheel_bytes = None
+                  if wheel_meta_name:
+                      text = zin.read(wheel_meta_name).decode("utf-8")
+                      text = re.sub(r"^Tag:.*$", f"Tag: {target_tag}", text, flags=re.MULTILINE)
+                      seen = False
+                      out_lines = []
+                      for ln in text.splitlines():
+                          if ln.startswith("Tag:"):
+                              if not seen:
+                                  out_lines.append(ln)
+                                  seen = True
+                          else:
+                              out_lines.append(ln)
+                      if not seen:
+                          out_lines.append(f"Tag: {target_tag}")
+                      updated_wheel_bytes = ("\n".join(out_lines) + "\n").encode("utf-8")
+
+                  with zipfile.ZipFile(tmp_whl, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                      for item in zin.infolist():
+                          data = zin.read(item.filename)
+                          if item.filename == wheel_meta_name and updated_wheel_bytes is not None:
+                              data = updated_wheel_bytes
+                          elif item.filename == record_name and wheel_meta_name and updated_wheel_bytes is not None:
+                              rec_lines = []
+                              for ln in data.decode("utf-8").splitlines():
+                                  if ln.startswith(f"{wheel_meta_name},"):
+                                      rec_lines.append(
+                                          f"{wheel_meta_name},{record_hash(updated_wheel_bytes)},{len(updated_wheel_bytes)}"
+                                      )
+                                  else:
+                                      rec_lines.append(ln)
+                              data = ("\n".join(rec_lines) + "\n").encode("utf-8")
+                          zout.writestr(item, data)
+
+                  os.replace(tmp_whl, new_whl)
+                  if new_whl != whl and whl.exists():
+                      whl.unlink()
+                  print(f"RETAGGED OK: {whl.name} -> {new_whl.name}")
           PY
           ls -lh dist/
+          sha256sum dist/*.whl
 
-      - name: Publish Release & trigger index update
+      - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -99,5 +231,4 @@ jobs:
           gh release create "$TAG" dist/*.whl \
             --repo "${{ github.repository }}" \
             --title "${{ inputs.package }} ${VER:-latest} (Android arm64-v8a 16KB)" \
-            --notes "Cross-compiled with NDK r27c, API 26+, 16KB page-aligned for PyStudio"
-          gh workflow run publish_index.yml --repo "${{ github.repository }}" --ref main
+            --notes "Cross-compiled with NDK r27c, CPython 3.14t, API 26+, verified AArch64 16KB page-aligned for PyStudio."
