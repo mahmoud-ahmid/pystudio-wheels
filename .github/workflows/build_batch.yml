@@ -101,7 +101,7 @@ jobs:
           export LDFLAGS="-Wl,-z,max-page-size=16384"
 
           mkdir -p work/src work/pkg dist
-          pip install --upgrade pip build wheel setuptools cython
+          pip install --upgrade pip build wheel setuptools cython setuptools_scm
           pip download --no-binary=:all: --no-deps -d work/src "$PKG"
 
           SRC_FILE=$(ls work/src/* | head -n1)
@@ -115,6 +115,16 @@ jobs:
             *) echo "ERROR: unsupported sdist format: $SRC_FILE" >&2; exit 1 ;;
           esac
 
+          if [ "$PKG" = "regex" ]; then
+            export CFLAGS="$CFLAGS -Dtimespec_get(ts,base)=(clock_gettime(CLOCK_REALTIME,(ts))==0?(base):0)"
+          fi
+          if [ "$PKG" = "xxhash" ]; then
+            # Replace x86_64 dispatch source with empty stub when cross-compiling for arm64-v8a
+            if [ -f work/pkg/deps/xxhash/xxh_x86dispatch.c ]; then
+              echo "/* disabled for arm64-v8a */" > work/pkg/deps/xxhash/xxh_x86dispatch.c
+            fi
+            export CFLAGS="$CFLAGS -DXXH_NO_INLINE_HINTS=1"
+          fi
           (cd work/pkg && python3 -m build --wheel --no-isolation --outdir "$GITHUB_WORKSPACE/dist")
 
       - name: Retag wheel, link libpython3.14t.so & verify Android ELF (16KB)
