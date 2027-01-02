@@ -1,0 +1,6 @@
+# Pure C / Cython packages (no external system libraries required)
+msgpack
+ujson
+regex
+markupsafe
+xxhash
