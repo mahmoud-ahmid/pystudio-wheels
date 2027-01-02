@@ -94,9 +94,10 @@ jobs:
 
           (cd work/pkg && python3 -m build --wheel --no-isolation --outdir "$GITHUB_WORKSPACE/dist")
 
-      - name: Retag wheel metadata & verify Android ELF (arm64-v8a, 16KB)
+      - name: Retag wheel metadata, link libpython3.14t.so & verify Android ELF (arm64-v8a, 16KB)
         run: |
           set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq patchelf >/dev/null
           NDK="${{ steps.ndk.outputs.ndk-path }}"
           READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 
@@ -158,9 +159,21 @@ jobs:
 
                   with tempfile.TemporaryDirectory() as td:
                       td_path = Path(td)
+                      patched_sos = {}
                       for s in so_names:
                           zin.extract(s, td_path)
-                          verify_so(td_path / s)
+                          so_file = td_path / s
+                          dyn_before = subprocess.check_output([readelf, "-d", str(so_file)], text=True)
+                          if "[libpython3.14t.so]" not in dyn_before:
+                              subprocess.check_call(
+                                  ["patchelf", "--page-size", "16384", "--add-needed", "libpython3.14t.so", str(so_file)]
+                              )
+                              print(f"LINKED NEEDED: {so_file.name} -> libpython3.14t.so")
+                          verify_so(so_file)
+                          dyn_after = subprocess.check_output([readelf, "-d", str(so_file)], text=True)
+                          if "[libpython3.14t.so]" not in dyn_after:
+                              raise RuntimeError(f"{so_file.name}: missing DT_NEEDED libpython3.14t.so")
+                          patched_sos[s] = so_file.read_bytes()
 
                   if not has_so:
                       print(f"PURE PYTHON WHEEL OK: {whl.name}")
@@ -205,7 +218,7 @@ jobs:
 
                   with zipfile.ZipFile(tmp_whl, "w", compression=zipfile.ZIP_DEFLATED) as zout:
                       for item in zin.infolist():
-                          data = zin.read(item.filename)
+                          data = patched_sos.get(item.filename, zin.read(item.filename))
                           out_name = so_rename_map.get(item.filename, item.filename)
                           if item.filename == wheel_meta_name and updated_wheel_bytes is not None:
                               data = updated_wheel_bytes
@@ -218,7 +231,11 @@ jobs:
                                       )
                                   else:
                                       parts = ln.split(",", 1)
-                                      if len(parts) == 2 and parts[0] in so_rename_map:
+                                      if len(parts) == 2 and parts[0] in patched_sos:
+                                          out_rec_name = so_rename_map.get(parts[0], parts[0])
+                                          b = patched_sos[parts[0]]
+                                          rec_lines.append(f"{out_rec_name},{record_hash(b)},{len(b)}")
+                                      elif len(parts) == 2 and parts[0] in so_rename_map:
                                           rec_lines.append(f"{so_rename_map[parts[0]]},{parts[1]}")
                                       else:
                                           rec_lines.append(ln)
